@@ -81,6 +81,7 @@ export class NovaSonicClient extends EventEmitter implements VoiceProvider {
           topP: 0.9,
           temperature: 0.7,
         },
+        turnDetectionConfiguration: { endpointingSensitivity: "MEDIUM" },
       },
     });
 
@@ -95,6 +96,7 @@ export class NovaSonicClient extends EventEmitter implements VoiceProvider {
           channelCount: 1,
           voiceId: this.voiceId,
           encoding: "base64",
+          audioType: "SPEECH",
         },
       },
     });
@@ -104,6 +106,7 @@ export class NovaSonicClient extends EventEmitter implements VoiceProvider {
         promptName: this.promptName,
         contentName: this.systemContentName,
         type: "TEXT",
+        interactive: false,
         role: "SYSTEM",
         textInputConfiguration: { mediaType: "text/plain" },
       },
@@ -140,6 +143,7 @@ export class NovaSonicClient extends EventEmitter implements VoiceProvider {
           promptName: this.promptName,
           contentName: this.audioContentName,
           type: "AUDIO",
+          interactive: true,
           role: "USER",
           audioInputConfiguration: {
             mediaType: "audio/lpcm",
