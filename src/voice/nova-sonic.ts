@@ -5,6 +5,7 @@ import {
   InvokeModelWithBidirectionalStreamCommand,
 } from "@aws-sdk/client-bedrock-runtime";
 import type { Env } from "../config/env";
+import type { VoiceProvider } from "./interface";
 
 /**
  * Real-time client for Amazon Nova 2 Sonic via Bedrock's bidirectional
@@ -41,7 +42,7 @@ const DEFAULT_SYSTEM_PROMPT =
   "You are a helpful, natural-sounding voice assistant. Speak conversationally and concisely. " +
   "Do not give long monologues. Listen carefully and respond naturally.";
 
-export class NovaSonicClient extends EventEmitter {
+export class NovaSonicClient extends EventEmitter implements VoiceProvider {
   private readonly client: BedrockRuntimeClient;
   private readonly env: Env;
   private readonly systemPrompt: string;

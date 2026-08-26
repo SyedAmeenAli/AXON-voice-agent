@@ -57,6 +57,34 @@ See [.env.example](.env.example). `AWS_ACCESS_KEY_ID` /
 `AWS_SECRET_ACCESS_KEY` are optional — the AWS SDK's standard credential
 chain (env vars, shared profile, instance role) is used if they're absent.
 
+## LOCAL DEVELOPMENT (offline-first, M2)
+
+The application can be run completely offline using:
+
+```
+VOICE_PROVIDER=mock
+TELEPHONY_PROVIDER=mock
+```
+
+These are the `.env.example` defaults — `npm run dev` with no `.env` at all
+already runs fully offline.
+
+**Mock mode** (`mock`/`mock`):
+- No AWS Bedrock calls, no Exotel calls, no phone calls, no cost.
+- `MockVoiceProvider` (`src/voice/mock-voice.ts`) stands in for Nova — clearly
+  labeled LOCAL MOCK — NOT NOVA, deterministic tone output only.
+- `MockTelephonyProvider` (`src/telephony/mock.ts`) stands in for Exotel.
+- Drive it with `npm run test:voice` (local simulator) or
+  `POST /api/dev/test-call` (see [docs/LOCAL_TESTING.md](docs/LOCAL_TESTING.md)).
+
+**Real mode** (`nova`/`exotel`):
+- Requires AWS Bedrock model access (Nova 2 Sonic) and Exotel KYC/Exophone.
+- Requires `PUBLIC_BASE_URL` reachable over public WSS.
+- The real `NovaSonicClient` / `ExotelProvider` implementations are used —
+  unchanged from Milestone 1, selected via `provider-factory.ts`. Selecting a
+  real provider without its credentials fails loudly (never silently falls
+  back to mock).
+
 ## 7. Local development
 
 ```bash
@@ -91,15 +119,28 @@ curl -X POST http://localhost:3000/api/calls \
 This spends real Exotel/AWS credits — do this deliberately, not as part of
 automated testing.
 
-## 10. Known limitations (honest, M1 scope)
+## 10. Known limitations (honest)
 
-- **Barge-in is not fully implemented.** `VoiceSession.clearOutboundAudio()`
-  and the Exotel `clear` event wiring exist, but there is no caller-speech
-  detection to trigger it yet — that's Milestone 2.
+- **Barge-in has no real speech-activity detection.** Every inbound media
+  frame received while the session is SPEAKING is treated as an
+  interruption — there's no VAD gate distinguishing "caller started talking"
+  from stray audio/noise. The state-machine + buffer-clearing + Exotel
+  `clear` mechanics are real and tested; the trigger condition is a
+  placeholder. See `docs/LOCAL_TESTING.md` and `src/voice/session.ts`.
+- Real Nova 2 Sonic interruption (cancelling generation server-side) is not
+  implemented — barge-in today only stops local playback/queueing; a real
+  Bedrock session may keep generating audio that's simply discarded on
+  arrival (harmless, but not bandwidth-free).
 - Linear-interpolation resampler, not a proper polyphase/sinc resampler —
   adequate for telephony voice, not audiophile-grade.
+- `CallMetrics` audio in/out "duration" is a first-to-last-event span, not
+  true speech duration.
 - No DB, no call logging/persistence, no campaigns, no auth, no frontend —
-  out of scope for Milestone 1 by design.
+  out of scope by design so far.
 - Nova Sonic event field names are transcribed from AWS docs prose, not a
   machine-readable schema (AWS hasn't published one for this event-stream
   API) — see the comment at the top of `src/voice/nova-sonic.ts`.
+- The `mark`-as-turn-end convention (`{"event":"mark","mark":{"name":"caller-turn-end"}}`)
+  used by the local simulator/test harness is a dev-only extension, not part
+  of the real documented Exotel protocol — real Nova/Exotel calls don't need
+  it (Nova detects end-of-speech itself).

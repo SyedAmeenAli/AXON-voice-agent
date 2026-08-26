@@ -1,7 +1,20 @@
 import { Router } from "express";
+import type { Env } from "../config/env";
 
-export const healthRouter = Router();
+export function healthRouter(env: Env): Router {
+  const router = Router();
 
-healthRouter.get("/health", (_req, res) => {
-  res.json({ ok: true, service: "voice-agent-platform" });
-});
+  router.get("/health", (_req, res) => {
+    res.json({
+      ok: true,
+      service: "voice-agent-platform",
+      mode: env.NODE_ENV,
+      providers: {
+        telephony: env.TELEPHONY_PROVIDER,
+        voice: env.VOICE_PROVIDER,
+      },
+    });
+  });
+
+  return router;
+}

@@ -19,4 +19,6 @@ export const envSchemaForTest = z.object({
   EXOTEL_CALLER_ID: z.string().optional(),
   PUBLIC_BASE_URL: z.string().url().optional(),
   EXOTEL_STREAM_SAMPLE_RATE: z.coerce.number().int().positive().default(16000),
+  VOICE_PROVIDER: z.enum(["nova", "mock"]).default("mock"),
+  TELEPHONY_PROVIDER: z.enum(["exotel", "mock"]).default("mock"),
 });

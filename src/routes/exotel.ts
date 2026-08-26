@@ -1,8 +1,8 @@
 import { Router } from "express";
 import { z } from "zod";
 import type { Env } from "../config/env";
-import { hasExotelCallCredentials } from "../config/env";
-import { ExotelProvider, isValidE164 } from "../telephony/exotel";
+import { isValidE164 } from "../telephony/exotel";
+import { createTelephonyProvider, MissingProviderCredentialsError } from "../voice/provider-factory";
 
 const callRequestSchema = z.object({
   phone: z.string().refine(isValidE164, { message: "phone must be E.164, e.g. +919876543210" }),
@@ -10,7 +10,6 @@ const callRequestSchema = z.object({
 
 export function buildExotelRouter(env: Env): Router {
   const router = Router();
-  const provider = new ExotelProvider(env);
 
   router.post("/api/calls", async (req, res) => {
     const parsed = callRequestSchema.safeParse(req.body);
@@ -19,13 +18,15 @@ export function buildExotelRouter(env: Env): Router {
       return;
     }
 
-    if (!hasExotelCallCredentials(env)) {
-      res.status(503).json({
-        ok: false,
-        error:
-          "Exotel is not fully configured on this server (missing account SID / API key / API token / caller ID / PUBLIC_BASE_URL). No call was placed.",
-      });
-      return;
+    let provider;
+    try {
+      provider = createTelephonyProvider(env);
+    } catch (err) {
+      if (err instanceof MissingProviderCredentialsError) {
+        res.status(503).json({ ok: false, error: err.message });
+        return;
+      }
+      throw err;
     }
 
     try {

@@ -1,35 +1,104 @@
-import type WebSocket from "ws";
+import { randomUUID } from "node:crypto";
 import type { Env } from "../config/env";
-import { chunkPcm16ForExotel, decodeBase64ToPcm16, encodePcm16ToBase64, resample24kTo16k } from "./audio";
+import { decodeBase64ToPcm16, encodePcm16ToBase64, resample24kTo16k } from "./audio";
 import { buildClearEvent, buildMediaEvent, parseExotelEvent } from "./events";
-import { NovaSonicClient } from "./nova-sonic";
+import { createVoiceProvider } from "./provider-factory";
+import type { VoiceProvider } from "./interface";
+import { CallStateMachine, SessionState } from "./call-state";
+import { OutboundAudioBuffer } from "./audio-buffer";
+import { CallMetrics } from "./metrics";
+import { logEvent } from "./logger";
 import type { ExotelInboundEvent } from "../types/voice";
 
 /**
- * One VoiceSession per Exotel WebSocket connection. Bridges Exotel AgentStream
- * audio to/from a NovaSonicClient. Guarantees deterministic cleanup: if either
- * side closes, the other is torn down too — no leaked Bedrock streams.
+ * Minimal structural contract for the WebSocket connection VoiceSession
+ * drives — satisfied by a real `ws` WebSocket AND by the in-process
+ * FakeWebSocket used in tests/dev tooling (src/dev/fake-ws.ts).
+ */
+export interface WebSocketLike extends NodeJS.EventEmitter {
+  send(data: string): void;
+  close(): void;
+  readonly readyState: number;
+  readonly OPEN: number;
+  readonly CONNECTING: number;
+}
+
+export interface VoiceSessionDeps {
+  createProvider?: (env: Env) => VoiceProvider;
+}
+
+/**
+ * One VoiceSession per Exotel WebSocket connection. Bridges Exotel
+ * AgentStream audio to/from a VoiceProvider (real Nova 2 Sonic or the local
+ * mock — chosen by provider-factory from env, or injected directly for
+ * tests). Guarantees deterministic cleanup: if either side closes, the
+ * other is torn down too.
+ *
+ * Barge-in (M2, honest scope): when caller audio arrives while SPEAKING, we
+ * transition to INTERRUPTED, instantly clear whatever's queued locally, bump
+ * the audio-buffer generation (so any audio the provider was still
+ * producing for the old turn is dropped on arrival), and send Exotel a
+ * `clear` event. What this does NOT do: real speech-activity detection —
+ * every inbound media frame while SPEAKING is treated as an interruption.
+ * Good enough for pipeline testing; a real VAD gate is future work.
  */
 export class VoiceSession {
+  readonly callId = randomUUID();
+  readonly metrics = new CallMetrics(this.callId);
+  private readonly state = new CallStateMachine();
+  private readonly buffer = new OutboundAudioBuffer(16000);
+
   private streamSid: string | null = null;
-  private nova: NovaSonicClient | null = null;
-  private closed = false;
+  private provider: VoiceProvider | null = null;
+  private turnGeneration = 0;
+  private ended = false;
+  private interruptionCount = 0;
 
   constructor(
-    private readonly ws: WebSocket,
-    private readonly env: Env
+    private readonly ws: WebSocketLike,
+    private readonly env: Env,
+    deps: VoiceSessionDeps = {}
   ) {
-    this.ws.on("message", (data) => this.onWsMessage(data));
+    const createProvider = deps.createProvider ?? createVoiceProvider;
+    this.createProvider = () => createProvider(this.env);
+
+    this.ws.on("message", (data: unknown) => this.onWsMessage(data));
     this.ws.on("close", () => this.onWsClose());
-    this.ws.on("error", (err) => this.onWsError(err));
+    this.ws.on("error", (err: Error) => this.onWsError(err));
+
+    logEvent("voice.session.created", { callId: this.callId, provider: env.VOICE_PROVIDER });
   }
 
-  private onWsMessage(data: WebSocket.RawData): void {
+  private readonly createProvider: () => VoiceProvider;
+
+  getState(): SessionState {
+    return this.state.getState();
+  }
+
+  getMetrics() {
+    return this.metrics.summary();
+  }
+
+  getInterruptionCount(): number {
+    return this.interruptionCount;
+  }
+
+  /**
+   * Dev/test-only convenience: explicitly end the caller's current audio
+   * turn (real Exotel/Nova don't need this — Nova detects end-of-speech
+   * itself). Used by the local simulator and /api/dev/test-call so mock
+   * scenarios are deterministic instead of timing-dependent.
+   */
+  commitTurn(): void {
+    this.provider?.endAudioTurn();
+  }
+
+  private onWsMessage(data: unknown): void {
     let event: ExotelInboundEvent;
     try {
-      event = parseExotelEvent(data.toString());
+      event = parseExotelEvent(String(data));
     } catch (err) {
-      console.error("[VoiceSession] malformed Exotel frame:", (err as Error).message);
+      logEvent("voice.session.malformed_frame", { callId: this.callId, error: (err as Error).message });
       return;
     }
 
@@ -42,73 +111,140 @@ export class VoiceSession {
       case "media":
         this.onMedia(event.media.payload);
         break;
+      case "mark":
+        if (event.mark?.name === "caller-turn-end") this.commitTurn();
+        break;
       case "stop":
         this.onStop();
         break;
       case "dtmf":
-      case "mark":
-        // No M1 behavior defined for these yet.
         break;
     }
   }
 
   private onStart(streamSid: string): void {
+    if (this.state.getState() !== SessionState.IDLE) return; // duplicate start, ignore
     this.streamSid = streamSid;
-    this.nova = new NovaSonicClient({ env: this.env });
 
-    this.nova.on("audio", (pcm24k: Buffer) => this.onNovaAudio(pcm24k));
-    this.nova.on("error", (err: Error) => {
-      console.error("[VoiceSession] Nova error:", err.message);
-    });
-    this.nova.on("close", () => {
-      // If Nova ends the stream unexpectedly while the call is still up, close our side too.
-      if (!this.closed) this.closeAll("nova-closed");
+    const t1 = this.state.transition(SessionState.CONNECTING);
+    if (!t1.ok) this.failTransition(t1.from, t1.to);
+
+    let provider: VoiceProvider;
+    try {
+      provider = this.createProvider();
+    } catch (err) {
+      logEvent("voice.session.provider_construct_failed", { callId: this.callId, error: (err as Error).message });
+      this.state.transition(SessionState.ERROR);
+      this.closeAll("provider-construct-failed");
+      return;
+    }
+    this.provider = provider;
+
+    provider.on("audio", (pcm) => this.onProviderAudio(pcm));
+    provider.on("turnComplete", () => this.onProviderTurnComplete());
+    provider.on("error", (err) => this.onProviderError(err));
+    provider.on("close", () => {
+      if (!this.ended) this.closeAll("provider-closed");
     });
 
-    this.nova.start().catch((err) => {
-      console.error("[VoiceSession] Nova start failed:", (err as Error).message);
-      this.closeAll("nova-start-failed");
-    });
+    provider
+      .start()
+      .then(() => {
+        this.metrics.markConnected();
+        const t2 = this.state.transition(SessionState.LISTENING);
+        if (!t2.ok) this.failTransition(t2.from, t2.to);
+        logEvent("voice.session.started", { callId: this.callId, provider: this.env.VOICE_PROVIDER });
+      })
+      .catch((err) => {
+        logEvent("voice.session.provider_start_failed", { callId: this.callId, error: (err as Error).message });
+        this.state.transition(SessionState.ERROR);
+        this.closeAll("provider-start-failed");
+      });
   }
 
   private onMedia(payloadBase64: string): void {
-    if (!this.nova) return;
+    if (!this.provider) return;
+
     let samples;
     try {
       samples = decodeBase64ToPcm16(payloadBase64);
     } catch (err) {
-      console.error("[VoiceSession] invalid media payload:", (err as Error).message);
+      logEvent("voice.session.invalid_media", { callId: this.callId, error: (err as Error).message });
       return;
     }
+
+    this.metrics.markAudioIn();
+
+    if (this.state.getState() === SessionState.SPEAKING) {
+      this.handleBargeIn();
+    }
+
     const buf = Buffer.from(samples.buffer, samples.byteOffset, samples.byteLength);
-    this.nova.sendAudio(buf);
+    this.provider.sendAudio(buf);
   }
 
-  private onNovaAudio(pcm24k: Buffer): void {
-    if (!this.streamSid || this.ws.readyState !== this.ws.OPEN) return;
+  private handleBargeIn(): void {
+    this.interruptionCount++;
+    const t1 = this.state.transition(SessionState.INTERRUPTED);
+    if (!t1.ok) return this.failTransition(t1.from, t1.to);
 
-    const samples24k = new Int16Array(pcm24k.buffer, pcm24k.byteOffset, pcm24k.byteLength / 2);
-    const samples16k = resample24kTo16k(samples24k);
+    this.buffer.clear(); // bumps generation — stale in-flight audio gets dropped on arrival
+    this.turnGeneration = this.buffer.currentGeneration();
+
+    if (this.streamSid && this.ws.readyState === this.ws.OPEN) {
+      this.ws.send(JSON.stringify(buildClearEvent(this.streamSid)));
+    }
+    logEvent("voice.session.interrupted", { callId: this.callId });
+
+    const t2 = this.state.transition(SessionState.LISTENING);
+    if (!t2.ok) this.failTransition(t2.from, t2.to);
+  }
+
+  private onProviderAudio(pcm: Buffer): void {
+    if (this.ended || !this.streamSid) return;
+
+    const current = this.state.getState();
+    if (current === SessionState.LISTENING || current === SessionState.THINKING) {
+      const t = this.state.transition(SessionState.SPEAKING);
+      if (!t.ok) return this.failTransition(t.from, t.to);
+      this.turnGeneration = this.buffer.currentGeneration();
+    } else if (current !== SessionState.SPEAKING) {
+      // INTERRUPTED/ENDING/ERROR/ENDED — drop, this audio belongs to a dead turn.
+      return;
+    }
+
+    this.metrics.markAudioOut();
+
+    let samplesIn: Int16Array;
+    try {
+      samplesIn = new Int16Array(pcm.buffer, pcm.byteOffset, pcm.byteLength / 2);
+    } catch {
+      return;
+    }
+    const samples16k = resample24kTo16k(samplesIn);
     const outBuf = Buffer.from(samples16k.buffer, samples16k.byteOffset, samples16k.byteLength);
 
-    for (const chunk of chunkPcm16ForExotel(outBuf)) {
-      const payload = encodePcm16ToBase64(
-        new Int16Array(chunk.buffer, chunk.byteOffset, chunk.byteLength / 2)
-      );
+    const accepted = this.buffer.push(outBuf, this.turnGeneration);
+    if (!accepted) return; // stale turn, already interrupted
+
+    if (this.ws.readyState !== this.ws.OPEN) return;
+    for (const chunk of this.buffer.drainChunked()) {
+      const payload = encodePcm16ToBase64(new Int16Array(chunk.buffer, chunk.byteOffset, chunk.byteLength / 2));
       this.ws.send(JSON.stringify(buildMediaEvent(this.streamSid, payload)));
     }
   }
 
-  /**
-   * Interruption / barge-in foundation (M1 scope, per spec — not full M2 barge-in):
-   * clears whatever Exotel has queued for playback. Full "caller started
-   * speaking mid-response" detection (VAD-driven) is NOT implemented yet —
-   * Nova Sonic's own turn-taking drives audioOutput today. This method exists
-   * so the wiring is in place for M2.
-   */
-  clearOutboundAudio(): void {
-    if (!this.streamSid || this.ws.readyState !== this.ws.OPEN) return;
-    this.ws.send(JSON.stringify(buildClearEvent(this.streamSid)));
+  private onProviderTurnComplete(): void {
+    if (this.state.getState() === SessionState.SPEAKING) {
+      const t = this.state.transition(SessionState.LISTENING);
+      if (!t.ok) this.failTransition(t.from, t.to);
+    }
+  }
+
+  private onProviderError(err: Error): void {
+    logEvent("voice.session.provider_error", { callId: this.callId, error: err.message });
+    this.state.transition(SessionState.ERROR);
+    this.closeAll("provider-error");
   }
 
   private onStop(): void {
@@ -120,17 +256,34 @@ export class VoiceSession {
   }
 
   private onWsError(err: Error): void {
-    console.error("[VoiceSession] WebSocket error:", err.message);
+    logEvent("voice.session.ws_error", { callId: this.callId, error: err.message });
     this.closeAll("ws-error");
   }
 
+  private failTransition(from: SessionState, to: SessionState): void {
+    logEvent("voice.session.invalid_transition", { callId: this.callId, from, to });
+  }
+
   private closeAll(reason: string): void {
-    if (this.closed) return;
-    this.closed = true;
-    this.nova?.close().catch((err) => console.error("[VoiceSession] Nova close error:", (err as Error).message));
+    if (this.ended) return; // duplicate stop / already closing — no-op, never throws
+    this.ended = true;
+
+    if (this.state.getState() !== SessionState.ENDED) {
+      this.state.transition(SessionState.ENDING);
+      this.state.transition(SessionState.ENDED);
+    }
+
+    this.buffer.end();
+    this.metrics.markEnded();
+
+    this.provider
+      ?.close()
+      .catch((err) => logEvent("voice.session.provider_close_error", { callId: this.callId, error: (err as Error).message }));
+
     if (this.ws.readyState === this.ws.OPEN || this.ws.readyState === this.ws.CONNECTING) {
       this.ws.close();
     }
-    console.log(`[VoiceSession] closed (${reason})`);
+
+    logEvent("voice.session.ended", { callId: this.callId, reason, metrics: this.metrics.summary() });
   }
 }

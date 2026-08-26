@@ -22,6 +22,11 @@ const envSchema = z.object({
   PUBLIC_BASE_URL: z.string().url().optional(),
 
   EXOTEL_STREAM_SAMPLE_RATE: z.coerce.number().int().positive().default(16000),
+
+  // Local-first M2: default to fully offline mock providers. Real providers
+  // are opt-in, never a silent fallback.
+  VOICE_PROVIDER: z.enum(["nova", "mock"]).default("mock"),
+  TELEPHONY_PROVIDER: z.enum(["exotel", "mock"]).default("mock"),
 });
 
 export type Env = z.infer<typeof envSchema>;
