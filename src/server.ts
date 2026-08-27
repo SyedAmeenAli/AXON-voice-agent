@@ -10,6 +10,24 @@ import { attachVoiceWebSocket } from "./voice/websocket";
 /** Builds the Express app. Exported (not just executed at module load) so tests and the voice-sim runner can boot the real app without a second copy of the wiring. */
 export function createApp(env: Env) {
   const app = express();
+
+  // Minimal, dev-only CORS for the web/ frontend (runs on a different port).
+  // No new dependency for two headers. Production should front this with a
+  // real reverse proxy / explicit origin allowlist — this is intentionally
+  // permissive only outside production.
+  app.use((req, res, next) => {
+    if (env.NODE_ENV !== "production") {
+      res.setHeader("Access-Control-Allow-Origin", req.headers.origin ?? "*");
+      res.setHeader("Access-Control-Allow-Methods", "GET,POST,OPTIONS");
+      res.setHeader("Access-Control-Allow-Headers", "Content-Type");
+    }
+    if (req.method === "OPTIONS") {
+      res.sendStatus(204);
+      return;
+    }
+    next();
+  });
+
   app.use(express.urlencoded({ extended: false })); // Exotel status callback posts form-encoded
   app.use(express.json());
 

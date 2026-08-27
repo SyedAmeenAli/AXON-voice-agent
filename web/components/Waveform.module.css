@@ -1,0 +1,121 @@
+.wrap {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  height: 120px;
+  border-radius: var(--radius-lg);
+  background: var(--bg-canvas);
+  border: 1px solid var(--border-default);
+  transition: border-color var(--duration-base) var(--ease-standard);
+}
+
+.bars {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  height: 60%;
+}
+
+.bar {
+  width: 3px;
+  border-radius: var(--radius-full);
+  background: var(--text-tertiary);
+  /* idle resting height driven by a per-bar seed so it reads as an engineered waveform, not a flat line */
+  height: calc(14% + var(--bar-seed, 0.5) * 22%);
+  transition: background-color var(--duration-base) var(--ease-standard), height var(--duration-base) var(--ease-standard);
+}
+
+/* IDLE — still, quiet, ready. */
+.idle .bar {
+  background: var(--border-strong);
+}
+
+/* CONNECTING — slow orbiting pulse, not a spinner. */
+.wrap.connecting {
+  border-color: var(--warning);
+}
+.connecting .bar {
+  background: var(--warning);
+  animation: connectPulse 1.6s ease-in-out infinite;
+}
+
+@keyframes connectPulse {
+  0%,
+  100% {
+    height: 14%;
+    opacity: 0.4;
+  }
+  50% {
+    height: 40%;
+    opacity: 1;
+  }
+}
+
+/* LISTENING — subtle reactive movement, restrained. */
+.listening .bar {
+  background: var(--accent);
+  animation: listen 1.1s ease-in-out infinite;
+}
+
+@keyframes listen {
+  0%,
+  100% {
+    height: calc(10% + var(--bar-seed, 0.5) * 14%);
+  }
+  50% {
+    height: calc(20% + var(--bar-seed, 0.5) * 30%);
+  }
+}
+
+/* THINKING — slow, deliberate, not urgent. */
+.thinking .bar {
+  background: var(--warning);
+  animation: think 2.2s ease-in-out infinite;
+}
+
+@keyframes think {
+  0%,
+  100% {
+    height: 16%;
+    opacity: 0.5;
+  }
+  50% {
+    height: 26%;
+    opacity: 0.9;
+  }
+}
+
+/* SPEAKING — the most dynamic state, still bounded (not a music visualizer). */
+.speaking .bar {
+  background: var(--success);
+  animation: speak 620ms ease-in-out infinite;
+}
+
+@keyframes speak {
+  0%,
+  100% {
+    height: calc(16% + var(--bar-seed, 0.5) * 20%);
+  }
+  50% {
+    height: calc(45% + var(--bar-seed, 0.5) * 45%);
+  }
+}
+
+/* ERROR — controlled, not alarming. */
+.wrap.error {
+  border-color: var(--danger);
+}
+.error .bar {
+  background: var(--danger);
+  height: 12%;
+  animation: errorSettle var(--duration-slow) var(--ease-standard) both;
+}
+
+@keyframes errorSettle {
+  from {
+    height: 40%;
+  }
+  to {
+    height: 12%;
+  }
+}
